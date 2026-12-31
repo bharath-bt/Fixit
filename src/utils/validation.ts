@@ -1,4 +1,4 @@
-import { REPAIR_STATUSES, type RepairStatus } from './lifecycle';
+import { REPAIR_STATUSES, type RepairStatus } from './lifecycle.ts';
 
 export const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 export const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;

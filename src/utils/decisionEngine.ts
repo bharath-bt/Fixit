@@ -1,4 +1,4 @@
-import type { PartAvailability, PartClassification } from './parts';
+import type { PartAvailability, PartClassification } from './parts.ts';
 
 export type DeviceCondition = 'excellent' | 'good' | 'fair' | 'poor';
 
