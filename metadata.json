@@ -1,0 +1,8 @@
+{
+  "name": "FixIt: Repair. Restore. Rely.",
+  "description": "Device repair booking and management platform with role-based dashboards, database-backed estimates, repair warranties, and Gemini-assisted fault classification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

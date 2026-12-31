@@ -1,0 +1,1052 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared Hardened Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'btbharath898@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+    function isTechnician() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'technician';
+    }
+    function isNonEmptyStr(v, maxLen) {
+      return v is string && v.size() >= 1 && v.size() <= maxLen;
+    }
+    function isBoundedStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+    function isDateStr(v) {
+      return v is string && v.size() == 10 && v.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+    function isSafeNum(v, minVal, maxVal) {
+      return v is number && v >= minVal && v <= maxVal;
+    }
+    function isSafeInt(v, minVal, maxVal) {
+      return v is int && v >= minVal && v <= maxVal;
+    }
+
+    // Allowed statuses across controlled repair lifecycle
+    function isValidLifecycleStatus(s) {
+      return s in [
+        'pending', 'confirmed', 'assigned', 'collected', 'in_diagnosis',
+        'quoted', 'approved', 'in_repair', 'quality_check', 'ready_delivery',
+        'completed', 'delayed', 'awaiting_parts', 'quote_rejected', 'disputed', 'cancelled'
+      ];
+    }
+
+    function isTerminalBookingStatus(s) {
+      return s in ['completed', 'cancelled'];
+    }
+
+    function isSafeImageDataUrl(v) {
+      return v is string && (v == '' || v.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'));
+    }
+
+    function isValidTechTransition(fromStatus, toStatus) {
+      return (fromStatus == 'confirmed' && toStatus in ['collected', 'delayed', 'in_diagnosis'])
+        || (fromStatus == 'assigned' && toStatus in ['collected', 'delayed'])
+        || (fromStatus == 'collected' && toStatus in ['in_diagnosis', 'delayed'])
+        || (fromStatus == 'in_diagnosis' && toStatus in ['quoted', 'awaiting_parts', 'delayed'])
+        || (fromStatus == 'quoted' && toStatus in ['delayed'])
+        || (fromStatus == 'approved' && toStatus in ['in_repair', 'awaiting_parts', 'delayed'])
+        || (fromStatus == 'in_repair' && toStatus in ['quality_check', 'awaiting_parts', 'delayed', 'quoted'])
+        || (fromStatus == 'quality_check' && toStatus in ['ready_delivery', 'in_repair', 'delayed'])
+        || (fromStatus == 'ready_delivery' && toStatus in ['completed', 'delayed'])
+        || (fromStatus == 'delayed' && toStatus in ['collected', 'in_diagnosis', 'in_repair', 'quality_check', 'ready_delivery', 'awaiting_parts'])
+        || (fromStatus == 'awaiting_parts' && toStatus in ['in_repair', 'quoted', 'delayed'])
+        || (fromStatus == 'quote_rejected' && toStatus in ['quoted', 'ready_delivery']);
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'phone', 'preferredLang', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'preferredLang', 'role', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isNonEmptyStr(data.displayName, 120)
+        && isBoundedStr(data.email, 200)
+        && isBoundedStr(data.phone, 30)
+        && data.preferredLang in [0, 1, 2]
+        && data.role in ['customer', 'technician', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data, userId) {
+      return data.keys().hasAll(['uid', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'grantedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidTechnician(data, techId) {
+      return data.keys().hasAll(['id', 'name', 'code', 'area', 'experienceYears', 'languages', 'priceMultiplier', 'rating', 'reviewIds', 'availabilityStatus', 'specialties', 'verified', 'isDemo', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'code', 'area', 'experienceYears', 'languages', 'priceMultiplier', 'rating', 'reviewIds', 'availabilityStatus', 'specialties', 'verified', 'isDemo', 'ownerUid', 'approvalStatus', 'bio', 'workshopName', 'createdAt', 'updatedAt'])
+        && data.id == techId
+        && isValidId(data.id)
+        && isNonEmptyStr(data.name, 100)
+        && isNonEmptyStr(data.code, 16)
+        && isNonEmptyStr(data.area, 60)
+        && isSafeNum(data.experienceYears, 0, 60)
+        && data.languages is list && data.languages.size() <= 5 && (data.languages.size() == 0 || data.languages[0] is int)
+        && isSafeNum(data.priceMultiplier, 0.5, 3.0)
+        && isSafeNum(data.rating, 0, 5)
+        && data.reviewIds is list && data.reviewIds.size() <= 10 && (data.reviewIds.size() == 0 || data.reviewIds[0] is int)
+        && data.availabilityStatus in [0, 1, 2]
+        && data.specialties is list && data.specialties.size() <= 12 && (data.specialties.size() == 0 || data.specialties[0] is string)
+        && data.verified is bool
+        && data.isDemo is bool
+        && isBoundedStr(data.ownerUid, 128)
+        && (!('approvalStatus' in data) || data.approvalStatus in ['pending', 'approved', 'rejected', 'suspended'])
+        && (!('bio' in data) || isBoundedStr(data.bio, 600))
+        && (!('workshopName' in data) || isBoundedStr(data.workshopName, 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTechApplication(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'phone', 'area', 'workshopName', 'bio', 'experienceYears', 'languages', 'specialties', 'priceMultiplier', 'availabilityStatus', 'certificationsSummary', 'verificationStatus', 'reviewerNotes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'area', 'workshopName', 'bio', 'experienceYears', 'languages', 'specialties', 'priceMultiplier', 'availabilityStatus', 'certificationsSummary', 'verificationStatus', 'reviewerNotes', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isNonEmptyStr(data.displayName, 120)
+        && isBoundedStr(data.email, 200)
+        && isNonEmptyStr(data.phone, 30)
+        && isNonEmptyStr(data.area, 60)
+        && isNonEmptyStr(data.workshopName, 120)
+        && isBoundedStr(data.bio, 800)
+        && isSafeNum(data.experienceYears, 0, 60)
+        && data.languages is list && data.languages.size() <= 5 && (data.languages.size() == 0 || data.languages[0] is int)
+        && data.specialties is list && data.specialties.size() <= 12 && (data.specialties.size() == 0 || data.specialties[0] is string)
+        && isSafeNum(data.priceMultiplier, 0.5, 3.0)
+        && data.availabilityStatus in [0, 1, 2]
+        && isBoundedStr(data.certificationsSummary, 500)
+        && data.verificationStatus in ['pending', 'under_review', 'approved', 'rejected', 'suspended']
+        && isBoundedStr(data.reviewerNotes, 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCredential(data, credId, ownerUid) {
+      return data.keys().hasAll(['id', 'ownerUid', 'docType', 'fileName', 'mimeType', 'byteSize', 'sha256Hex', 'previewDataUrl', 'notes', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'docType', 'fileName', 'mimeType', 'byteSize', 'sha256Hex', 'previewDataUrl', 'notes', 'status', 'createdAt'])
+        && data.id == credId
+        && isValidId(data.id)
+        && data.ownerUid == ownerUid
+        && data.docType in ['gov_id', 'trade_certificate', 'shop_license', 'brand_auth', 'other']
+        && isNonEmptyStr(data.fileName, 160)
+        && data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+        && isSafeNum(data.byteSize, 1, 10485760)
+        && isNonEmptyStr(data.sha256Hex, 64)
+        && isBoundedStr(data.previewDataUrl, 120000)
+        && isSafeImageDataUrl(data.previewDataUrl)
+        && isBoundedStr(data.notes, 300)
+        && data.status in ['submitted', 'verified', 'rejected']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPricingRule(data, ruleId) {
+      return data.keys().hasAll(['id', 'deviceSlug', 'faultSlug', 'partsMinInr', 'partsMaxInr', 'labourBaseInr', 'pickupFeeInr', 'durationMinHours', 'durationMaxHours', 'uncertaintyPct', 'warrantyDays', 'notes', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'deviceSlug', 'faultSlug', 'partsMinInr', 'partsMaxInr', 'labourBaseInr', 'pickupFeeInr', 'durationMinHours', 'durationMaxHours', 'uncertaintyPct', 'warrantyDays', 'notes', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.id == ruleId
+        && isValidId(data.id)
+        && isNonEmptyStr(data.deviceSlug, 40)
+        && isNonEmptyStr(data.faultSlug, 40)
+        && isSafeNum(data.partsMinInr, 0, 500000)
+        && isSafeNum(data.partsMaxInr, 0, 500000)
+        && data.partsMaxInr >= data.partsMinInr
+        && isSafeNum(data.labourBaseInr, 0, 100000)
+        && isSafeNum(data.pickupFeeInr, 0, 20000)
+        && isSafeNum(data.durationMinHours, 0.5, 720)
+        && isSafeNum(data.durationMaxHours, 0.5, 720)
+        && data.durationMaxHours >= data.durationMinHours
+        && isSafeNum(data.uncertaintyPct, 0, 80)
+        && isSafeInt(data.warrantyDays, 0, 1095)
+        && isBoundedStr(data.notes, 300)
+        && data.isDemo is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDevice(data, deviceId) {
+      return data.keys().hasAll(['id', 'ownerId', 'categoryIndex', 'categorySlug', 'brand', 'model', 'serialNote', 'purchaseYear', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'categoryIndex', 'categorySlug', 'brand', 'model', 'serialNote', 'purchaseYear', 'notes', 'passportId', 'createdAt', 'updatedAt'])
+        && data.id == deviceId
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.categoryIndex in [0, 1, 2, 3, 4, 5, 6, 7]
+        && isNonEmptyStr(data.categorySlug, 40)
+        && isNonEmptyStr(data.brand, 80)
+        && isNonEmptyStr(data.model, 120)
+        && isBoundedStr(data.serialNote, 80)
+        && isSafeInt(data.purchaseYear, 1990, 2035)
+        && isBoundedStr(data.notes, 400)
+        && (!('passportId' in data) || isBoundedStr(data.passportId, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiClassification(ai) {
+      return ai is map
+        && ai.keys().hasOnly(['suggestedFaultSlug', 'confidence', 'severity', 'summary', 'model', 'usedGemini'])
+        && (!('suggestedFaultSlug' in ai) || isBoundedStr(ai.suggestedFaultSlug, 40))
+        && (!('confidence' in ai) || isBoundedStr(ai.confidence, 20))
+        && (!('severity' in ai) || isBoundedStr(ai.severity, 20))
+        && (!('summary' in ai) || isBoundedStr(ai.summary, 400))
+        && (!('model' in ai) || isBoundedStr(ai.model, 60))
+        && (!('usedGemini' in ai) || ai.usedGemini is bool);
+    }
+
+    function isValidEstimate(est) {
+      return est is map
+        && est.keys().hasAll(['partsMin', 'partsMax', 'labour', 'pickupFee', 'urgencyFee', 'totalMin', 'totalMax', 'durationMinHours', 'durationMaxHours', 'uncertaintyPct', 'ruleId', 'isDemoEstimate'])
+        && est.keys().hasOnly(['partsMin', 'partsMax', 'labour', 'pickupFee', 'urgencyFee', 'totalMin', 'totalMax', 'durationMinHours', 'durationMaxHours', 'uncertaintyPct', 'ruleId', 'isDemoEstimate'])
+        && isSafeNum(est.partsMin, 0, 500000)
+        && isSafeNum(est.partsMax, 0, 500000)
+        && isSafeNum(est.labour, 0, 100000)
+        && isSafeNum(est.pickupFee, 0, 20000)
+        && isSafeNum(est.urgencyFee, 0, 50000)
+        && isSafeNum(est.totalMin, 0, 700000)
+        && isSafeNum(est.totalMax, 0, 700000)
+        && isSafeNum(est.durationMinHours, 0.5, 720)
+        && isSafeNum(est.durationMaxHours, 0.5, 720)
+        && isSafeNum(est.uncertaintyPct, 0, 80)
+        && isBoundedStr(est.ruleId, 128)
+        && est.isDemoEstimate is bool;
+    }
+
+    function isValidLogisticsStatus(s) {
+      return s in [
+        'unscheduled', 'scheduled', 'en_route_pickup', 'collected',
+        'in_transit_workshop', 'at_workshop', 'out_for_delivery', 'delivered',
+        'centre_awaiting_dropoff', 'centre_received', 'centre_ready_pickup'
+      ];
+    }
+
+    function isValidBooking(data, bookingId) {
+      return data.keys().hasAll(['id', 'ownerId', 'ownerName', 'deviceId', 'deviceCategoryIndex', 'deviceCategorySlug', 'brand', 'model', 'area', 'faultSlug', 'faultDescription', 'servicePreference', 'urgency', 'address', 'pickupDate', 'timeSlot', 'technicianId', 'technicianUid', 'technicianName', 'photoAttachedName', 'photoSummary', 'aiClassification', 'estimate', 'status', 'statusNote', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'ownerName', 'deviceId', 'deviceCategoryIndex', 'deviceCategorySlug', 'brand', 'model', 'area', 'faultSlug', 'faultDescription', 'servicePreference', 'urgency', 'address', 'pickupDate', 'timeSlot', 'technicianId', 'technicianUid', 'technicianName', 'photoAttachedName', 'photoSummary', 'aiClassification', 'estimate', 'status', 'statusNote', 'isDemo', 'diagnosisNotes', 'spareParts', 'qualityChecks', 'etaDate', 'delayReason', 'disputeReason', 'disputeResolution', 'logisticsStatus', 'logisticsAssigneeName', 'logisticsNotes', 'rescheduleCount', 'createdAt', 'updatedAt'])
+        && data.id == bookingId
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isNonEmptyStr(data.ownerName, 120)
+        && isBoundedStr(data.deviceId, 128)
+        && data.deviceCategoryIndex in [0, 1, 2, 3, 4, 5, 6, 7]
+        && isNonEmptyStr(data.deviceCategorySlug, 40)
+        && isNonEmptyStr(data.brand, 80)
+        && isNonEmptyStr(data.model, 120)
+        && isNonEmptyStr(data.area, 60)
+        && isNonEmptyStr(data.faultSlug, 40)
+        && isBoundedStr(data.faultDescription, 1000)
+        && data.servicePreference in ['pickup', 'drop_off', 'onsite']
+        && data.urgency in ['standard', 'express']
+        && isNonEmptyStr(data.address, 300)
+        && isDateStr(data.pickupDate)
+        && data.timeSlot in ['morning', 'afternoon', 'evening']
+        && isNonEmptyStr(data.technicianId, 128)
+        && isBoundedStr(data.technicianUid, 128)
+        && isNonEmptyStr(data.technicianName, 100)
+        && isBoundedStr(data.photoAttachedName, 160)
+        && isBoundedStr(data.photoSummary, 500)
+        && isValidAiClassification(data.aiClassification)
+        && isValidEstimate(data.estimate)
+        && isValidLifecycleStatus(data.status)
+        && isBoundedStr(data.statusNote, 400)
+        && data.isDemo is bool
+        && (!('diagnosisNotes' in data) || isBoundedStr(data.diagnosisNotes, 1000))
+        && (!('spareParts' in data) || (data.spareParts is list && data.spareParts.size() <= 10 && (data.spareParts.size() == 0 || data.spareParts[0] is map)))
+        && (!('qualityChecks' in data) || (data.qualityChecks is list && data.qualityChecks.size() <= 10 && (data.qualityChecks.size() == 0 || data.qualityChecks[0] is string)))
+        && (!('etaDate' in data) || data.etaDate == '' || isDateStr(data.etaDate))
+        && (!('delayReason' in data) || isBoundedStr(data.delayReason, 400))
+        && (!('disputeReason' in data) || isBoundedStr(data.disputeReason, 600))
+        && (!('disputeResolution' in data) || isBoundedStr(data.disputeResolution, 600))
+        && (!('logisticsStatus' in data) || isValidLogisticsStatus(data.logisticsStatus))
+        && (!('logisticsAssigneeName' in data) || isBoundedStr(data.logisticsAssigneeName, 100))
+        && (!('logisticsNotes' in data) || isBoundedStr(data.logisticsNotes, 400))
+        && (!('rescheduleCount' in data) || isSafeInt(data.rescheduleCount, 0, 50))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustodyEntry(data, entryId, bookingId) {
+      return data.keys().hasAll(['id', 'bookingId', 'stage', 'conditionNotes', 'accessories', 'photoPreviewDataUrl', 'photoFileName', 'locationNote', 'actorUid', 'actorRole', 'actorName', 'otpVerified', 'customerAcknowledged', 'acknowledgedAt', 'createdAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'stage', 'conditionNotes', 'accessories', 'photoPreviewDataUrl', 'photoFileName', 'locationNote', 'actorUid', 'actorRole', 'actorName', 'otpVerified', 'customerAcknowledged', 'acknowledgedAt', 'createdAt'])
+        && data.id == entryId
+        && isValidId(data.id)
+        && data.bookingId == bookingId
+        && data.stage in ['pickup_collection', 'transit_to_workshop', 'workshop_intake', 'transit_to_customer', 'return_delivery', 'centre_dropoff', 'centre_pickup']
+        && isNonEmptyStr(data.conditionNotes, 800)
+        && data.accessories is list && data.accessories.size() <= 15 && (data.accessories.size() == 0 || data.accessories[0] is string)
+        && isBoundedStr(data.photoPreviewDataUrl, 120000)
+        && isSafeImageDataUrl(data.photoPreviewDataUrl)
+        && isBoundedStr(data.photoFileName, 160)
+        && isNonEmptyStr(data.locationNote, 200)
+        && isValidId(data.actorUid)
+        && data.actorRole in ['customer', 'technician', 'admin']
+        && isNonEmptyStr(data.actorName, 120)
+        && data.otpVerified is bool
+        && data.customerAcknowledged is bool
+        && isBoundedStr(data.acknowledgedAt, 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHandoverCode(data, codeId, bookingId) {
+      return data.keys().hasAll(['id', 'bookingId', 'purpose', 'saltHex', 'codeHash', 'expiresAtMs', 'attempts', 'used', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'purpose', 'saltHex', 'codeHash', 'expiresAtMs', 'attempts', 'used', 'createdByUid', 'createdAt'])
+        && data.id == codeId
+        && isValidId(data.id)
+        && data.bookingId == bookingId
+        && data.purpose in ['collection', 'return_delivery']
+        && isNonEmptyStr(data.saltHex, 64)
+        && isNonEmptyStr(data.codeHash, 64)
+        && data.expiresAtMs is number && data.expiresAtMs > 0
+        && isSafeInt(data.attempts, 0, 10)
+        && data.used is bool
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBookingEvent(data, eventId, bookingId) {
+      return data.keys().hasAll(['id', 'bookingId', 'actorUid', 'actorRole', 'actorName', 'eventType', 'fromStatus', 'toStatus', 'note', 'createdAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'actorUid', 'actorRole', 'actorName', 'eventType', 'fromStatus', 'toStatus', 'note', 'createdAt'])
+        && data.id == eventId
+        && isValidId(data.id)
+        && data.bookingId == bookingId
+        && isValidId(data.actorUid)
+        && data.actorRole in ['customer', 'technician', 'admin']
+        && isNonEmptyStr(data.actorName, 120)
+        && isNonEmptyStr(data.eventType, 40)
+        && isBoundedStr(data.fromStatus, 40)
+        && isBoundedStr(data.toStatus, 40)
+        && isBoundedStr(data.note, 600)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data, notifId) {
+      return data.keys().hasAll(['id', 'recipientUid', 'bookingId', 'title', 'message', 'type', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientUid', 'bookingId', 'title', 'message', 'type', 'read', 'createdAt'])
+        && data.id == notifId
+        && isValidId(data.id)
+        && isValidId(data.recipientUid)
+        && isBoundedStr(data.bookingId, 128)
+        && isNonEmptyStr(data.title, 140)
+        && isBoundedStr(data.message, 600)
+        && data.type in ['info', 'action', 'warning', 'success']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidQuotation(data, quoteId) {
+      return data.keys().hasAll(['id', 'bookingId', 'ownerId', 'technicianUid', 'partsCost', 'labourCost', 'pickupFee', 'taxAmount', 'totalCost', 'warrantyDays', 'notes', 'status', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'ownerId', 'technicianUid', 'partsCost', 'labourCost', 'pickupFee', 'taxAmount', 'totalCost', 'warrantyDays', 'notes', 'status', 'isDemo', 'diagnosisSummary', 'diagnosisFee', 'otherCharges', 'estimatedCompletionDate', 'warrantyTerms', 'spareParts', 'partOptions', 'selectedPartOptionId', 'selectedPartSnapshot', 'revision', 'previousQuoteId', 'customerNote', 'createdAt', 'updatedAt'])
+        && data.id == quoteId
+        && isValidId(data.id)
+        && isValidId(data.bookingId)
+        && isValidId(data.ownerId)
+        && isValidId(data.technicianUid)
+        && isSafeNum(data.partsCost, 0, 500000)
+        && isSafeNum(data.labourCost, 0, 100000)
+        && isSafeNum(data.pickupFee, 0, 20000)
+        && isSafeNum(data.taxAmount, 0, 150000)
+        && isSafeNum(data.totalCost, 0, 800000)
+        && isSafeInt(data.warrantyDays, 0, 1095)
+        && isBoundedStr(data.notes, 600)
+        && data.status in ['sent', 'clarification_requested', 'approved', 'rejected', 'superseded']
+        && data.isDemo is bool
+        && (!('diagnosisSummary' in data) || isBoundedStr(data.diagnosisSummary, 600))
+        && (!('diagnosisFee' in data) || isSafeNum(data.diagnosisFee, 0, 50000))
+        && (!('otherCharges' in data) || isSafeNum(data.otherCharges, 0, 50000))
+        && (!('estimatedCompletionDate' in data) || data.estimatedCompletionDate == '' || isDateStr(data.estimatedCompletionDate))
+        && (!('warrantyTerms' in data) || isBoundedStr(data.warrantyTerms, 500))
+        && (!('spareParts' in data) || (data.spareParts is list && data.spareParts.size() <= 10 && (data.spareParts.size() == 0 || data.spareParts[0] is map)))
+        && (!('partOptions' in data) || (data.partOptions is list && data.partOptions.size() <= 6 && (data.partOptions.size() == 0 || data.partOptions[0] is map)))
+        && (!('selectedPartOptionId' in data) || isBoundedStr(data.selectedPartOptionId, 128))
+        && (!('selectedPartSnapshot' in data) || isBoundedStr(data.selectedPartSnapshot, 400))
+        && (!('revision' in data) || isSafeInt(data.revision, 1, 50))
+        && (!('previousQuoteId' in data) || isBoundedStr(data.previousQuoteId, 128))
+        && (!('customerNote' in data) || isBoundedStr(data.customerNote, 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRepairRecord(data, recordId) {
+      return data.keys().hasAll(['id', 'bookingId', 'ownerId', 'technicianUid', 'technicianName', 'deviceSummary', 'diagnosis', 'workPerformed', 'partsReplaced', 'finalCost', 'completedDate', 'isDemo', 'createdAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'ownerId', 'technicianUid', 'technicianName', 'deviceSummary', 'diagnosis', 'workPerformed', 'partsReplaced', 'finalCost', 'completedDate', 'isDemo', 'deviceId', 'passportId', 'verifyCode', 'warrantyId', 'partsAuthenticity', 'qualityChecks', 'maintenanceNotes', 'recordHash', 'revisionCount', 'verifiedTechBadge', 'createdAt'])
+        && data.id == recordId
+        && isValidId(data.id)
+        && isValidId(data.bookingId)
+        && isValidId(data.ownerId)
+        && isValidId(data.technicianUid)
+        && isNonEmptyStr(data.technicianName, 100)
+        && isNonEmptyStr(data.deviceSummary, 160)
+        && isNonEmptyStr(data.diagnosis, 600)
+        && isNonEmptyStr(data.workPerformed, 800)
+        && data.partsReplaced is list && data.partsReplaced.size() <= 10 && (data.partsReplaced.size() == 0 || data.partsReplaced[0] is string)
+        && isSafeNum(data.finalCost, 0, 800000)
+        && isDateStr(data.completedDate)
+        && data.isDemo is bool
+        && (!('deviceId' in data) || isBoundedStr(data.deviceId, 128))
+        && (!('passportId' in data) || isBoundedStr(data.passportId, 40))
+        && (!('verifyCode' in data) || isBoundedStr(data.verifyCode, 64))
+        && (!('warrantyId' in data) || isBoundedStr(data.warrantyId, 128))
+        && (!('partsAuthenticity' in data) || (data.partsAuthenticity is list && data.partsAuthenticity.size() <= 10 && (data.partsAuthenticity.size() == 0 || data.partsAuthenticity[0] is map)))
+        && (!('qualityChecks' in data) || (data.qualityChecks is list && data.qualityChecks.size() <= 10 && (data.qualityChecks.size() == 0 || data.qualityChecks[0] is string)))
+        && (!('maintenanceNotes' in data) || isBoundedStr(data.maintenanceNotes, 800))
+        && (!('recordHash' in data) || isBoundedStr(data.recordHash, 64))
+        && (!('revisionCount' in data) || isSafeInt(data.revisionCount, 0, 100))
+        && (!('verifiedTechBadge' in data) || data.verifiedTechBadge is bool)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRecordRevision(data, revId, recordId) {
+      return data.keys().hasAll(['id', 'recordId', 'revisionNumber', 'reason', 'changesSummary', 'maintenanceNotes', 'editorUid', 'editorName', 'editorRole', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recordId', 'revisionNumber', 'reason', 'changesSummary', 'maintenanceNotes', 'editorUid', 'editorName', 'editorRole', 'createdAt'])
+        && data.id == revId
+        && isValidId(data.id)
+        && data.recordId == recordId
+        && isSafeInt(data.revisionNumber, 1, 100)
+        && isNonEmptyStr(data.reason, 300)
+        && isNonEmptyStr(data.changesSummary, 800)
+        && isBoundedStr(data.maintenanceNotes, 600)
+        && isValidId(data.editorUid)
+        && isNonEmptyStr(data.editorName, 120)
+        && data.editorRole in ['technician', 'admin']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWarranty(data, warrantyId) {
+      return data.keys().hasAll(['id', 'bookingId', 'recordId', 'ownerId', 'deviceSummary', 'coverage', 'durationDays', 'startDate', 'expiryDate', 'status', 'claimNote', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'bookingId', 'recordId', 'ownerId', 'deviceSummary', 'coverage', 'durationDays', 'startDate', 'expiryDate', 'status', 'claimNote', 'isDemo', 'deviceId', 'passportId', 'verifyCode', 'claimSubmittedAt', 'claimReason', 'claimResolution', 'resolvedAt', 'createdAt', 'updatedAt'])
+        && data.id == warrantyId
+        && isValidId(data.id)
+        && isValidId(data.bookingId)
+        && isBoundedStr(data.recordId, 128)
+        && isValidId(data.ownerId)
+        && isNonEmptyStr(data.deviceSummary, 160)
+        && isNonEmptyStr(data.coverage, 400)
+        && isSafeInt(data.durationDays, 1, 1095)
+        && isDateStr(data.startDate)
+        && isDateStr(data.expiryDate)
+        && data.status in ['active', 'expired', 'claimed', 'under_review', 'approved', 'rejected', 'resolved']
+        && isBoundedStr(data.claimNote, 400)
+        && data.isDemo is bool
+        && (!('deviceId' in data) || isBoundedStr(data.deviceId, 128))
+        && (!('passportId' in data) || isBoundedStr(data.passportId, 40))
+        && (!('verifyCode' in data) || isBoundedStr(data.verifyCode, 64))
+        && (!('claimSubmittedAt' in data) || isBoundedStr(data.claimSubmittedAt, 40))
+        && (!('claimReason' in data) || isBoundedStr(data.claimReason, 600))
+        && (!('claimResolution' in data) || isBoundedStr(data.claimResolution, 600))
+        && (!('resolvedAt' in data) || isBoundedStr(data.resolvedAt, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Privacy-safe public passport verification (STRICTLY NO owner PII!)
+    function isValidPublicPassport(data, verifyCode) {
+      return data.keys().hasAll(['verifyCode', 'passportId', 'deviceCategory', 'brand', 'model', 'maskedSerial', 'repairCount', 'lastServiceDate', 'verifiedTechName', 'verifiedTechBadge', 'warrantyActive', 'warrantyExpiryDate', 'partsSummary', 'qcPassedCount', 'recordHash', 'issuedDate', 'isDemo', 'updatedAt'])
+        && data.keys().hasOnly(['verifyCode', 'passportId', 'deviceCategory', 'brand', 'model', 'maskedSerial', 'repairCount', 'lastServiceDate', 'verifiedTechName', 'verifiedTechBadge', 'warrantyActive', 'warrantyExpiryDate', 'partsSummary', 'qcPassedCount', 'recordHash', 'issuedDate', 'isDemo', 'updatedAt'])
+        && data.verifyCode == verifyCode
+        && isValidId(data.verifyCode)
+        && isNonEmptyStr(data.passportId, 40)
+        && isNonEmptyStr(data.deviceCategory, 60)
+        && isNonEmptyStr(data.brand, 80)
+        && isNonEmptyStr(data.model, 120)
+        && isBoundedStr(data.maskedSerial, 24)
+        && isSafeInt(data.repairCount, 0, 200)
+        && (data.lastServiceDate == '' || isDateStr(data.lastServiceDate))
+        && isBoundedStr(data.verifiedTechName, 100)
+        && data.verifiedTechBadge is bool
+        && data.warrantyActive is bool
+        && (data.warrantyExpiryDate == '' || isDateStr(data.warrantyExpiryDate))
+        && data.partsSummary is list && data.partsSummary.size() <= 15 && (data.partsSummary.size() == 0 || data.partsSummary[0] is string)
+        && isSafeInt(data.qcPassedCount, 0, 20)
+        && isBoundedStr(data.recordHash, 64)
+        && isDateStr(data.issuedDate)
+        && data.isDemo is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSparePart(data, partId) {
+      return data.keys().hasAll(['id', 'name', 'deviceSlug', 'faultSlug', 'compatibleModels', 'manufacturer', 'supplier', 'classification', 'priceInr', 'availability', 'leadTimeDays', 'warrantyDays', 'mfrPartRef', 'supplierInvoiceRef', 'batchNumber', 'docFileName', 'docSha256Hex', 'qrLabelOnly', 'attestedVerified', 'attestedBy', 'notes', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'deviceSlug', 'faultSlug', 'compatibleModels', 'manufacturer', 'supplier', 'classification', 'priceInr', 'availability', 'leadTimeDays', 'warrantyDays', 'mfrPartRef', 'supplierInvoiceRef', 'batchNumber', 'docFileName', 'docSha256Hex', 'qrLabelOnly', 'attestedVerified', 'attestedBy', 'notes', 'isDemo', 'createdAt', 'updatedAt'])
+        && data.id == partId
+        && isValidId(data.id)
+        && isNonEmptyStr(data.name, 140)
+        && isNonEmptyStr(data.deviceSlug, 40)
+        && isNonEmptyStr(data.faultSlug, 40)
+        && data.compatibleModels is list && data.compatibleModels.size() <= 20 && (data.compatibleModels.size() == 0 || data.compatibleModels[0] is string)
+        && isNonEmptyStr(data.manufacturer, 120)
+        && isNonEmptyStr(data.supplier, 120)
+        && data.classification in ['genuine_manufacturer', 'oem_supplied', 'aftermarket', 'refurbished', 'unverified']
+        && isSafeNum(data.priceInr, 0, 500000)
+        && data.availability in ['in_stock', 'low_stock', 'backordered', 'out_of_stock']
+        && isSafeInt(data.leadTimeDays, 0, 120)
+        && isSafeInt(data.warrantyDays, 0, 1095)
+        && isBoundedStr(data.mfrPartRef, 80)
+        && isBoundedStr(data.supplierInvoiceRef, 80)
+        && isBoundedStr(data.batchNumber, 80)
+        && isBoundedStr(data.docFileName, 160)
+        && isBoundedStr(data.docSha256Hex, 64)
+        && data.qrLabelOnly is bool
+        && data.attestedVerified is bool
+        && isBoundedStr(data.attestedBy, 120)
+        && isBoundedStr(data.notes, 500)
+        && data.isDemo is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- /users/{userId} (PII Isolated) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'customer' || (incoming().role == 'admin' && isAdmin()));
+      allow update: if isVerified() && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'preferredLang', 'updatedAt'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'preferredLang', 'role', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // ---- /admins/{userId} ----
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(userId) && isValidAdminMarker(incoming(), userId) && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // ---- /technicianApplications/{uid} (Private PII + Verification Workflow) ----
+    match /technicianApplications/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isOwner(uid)
+        && isValidTechApplication(incoming(), uid)
+        && incoming().verificationStatus == 'pending'
+        && incoming().reviewerNotes == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid)
+        && isValidTechApplication(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(uid)
+            && incoming().reviewerNotes == existing().reviewerNotes
+            && (incoming().verificationStatus == existing().verificationStatus || (existing().verificationStatus == 'rejected' && incoming().verificationStatus == 'pending'))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'area', 'workshopName', 'bio', 'experienceYears', 'languages', 'specialties', 'priceMultiplier', 'availabilityStatus', 'certificationsSummary', 'verificationStatus', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(uid);
+
+      // Private uploaded credential metadata & small redacted preview
+      match /credentials/{credId} {
+        allow get: if isValidId(uid) && isValidId(credId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isVerified() && isValidId(uid) && isValidId(credId) && isOwner(uid)
+          && isValidCredential(incoming(), credId, uid)
+          && incoming().status == 'submitted'
+          && incoming().createdAt == request.time;
+        allow update: if isAdmin() && isValidId(uid) && isValidId(credId)
+          && isValidCredential(incoming(), credId, uid)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isVerified() && isValidId(uid) && isValidId(credId) && (isOwner(uid) || isAdmin());
+      }
+    }
+
+    // ---- /technicians/{technicianId} (Public Directory, No PII) ----
+    match /technicians/{technicianId} {
+      allow get: if isValidId(technicianId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(technicianId)
+        && isValidTechnician(incoming(), technicianId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(technicianId)
+        && isValidTechnician(incoming(), technicianId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availabilityStatus', 'bio', 'workshopName', 'specialties', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(technicianId);
+    }
+
+    // ---- /pricingRules/{ruleId} (Public Rate Card) ----
+    match /pricingRules/{ruleId} {
+      allow get: if isValidId(ruleId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(ruleId)
+        && isValidPricingRule(incoming(), ruleId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(ruleId)
+        && isValidPricingRule(incoming(), ruleId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(ruleId);
+    }
+
+    // ---- /devices/{deviceId} ----
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(deviceId)
+        && isValidDevice(incoming(), deviceId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(deviceId)
+        && isValidDevice(incoming(), deviceId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['categoryIndex', 'categorySlug', 'brand', 'model', 'serialNote', 'purchaseYear', 'notes', 'passportId', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(deviceId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // ---- /bookings/{bookingId} ----
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        (isTechnician() && existing().technicianUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        existing().technicianUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(bookingId)
+        && isValidBooking(incoming(), bookingId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().technicianUid == '' ||
+          (exists(/databases/$(database)/documents/technicians/$(incoming().technicianId))
+            && get(/databases/$(database)/documents/technicians/$(incoming().technicianId)).data.ownerUid == incoming().technicianUid
+            && get(/databases/$(database)/documents/technicians/$(incoming().technicianId)).data.verified == true)
+        );
+      allow update: if isVerified() && isValidId(bookingId)
+        && isValidBooking(incoming(), bookingId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          // Customer reschedule (including logistics metadata & reschedule counter)
+          (existing().ownerId == request.auth.uid
+            && existing().status in ['pending', 'confirmed', 'assigned']
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['pickupDate', 'timeSlot', 'address', 'statusNote', 'logisticsStatus', 'logisticsNotes', 'rescheduleCount', 'updatedAt'])) ||
+          // Customer cancel / approve / reject quote / confirm delivery / raise dispute (non-terminal)
+          (existing().ownerId == request.auth.uid
+            && !isTerminalBookingStatus(existing().status)
+            && incoming().status in ['approved', 'quote_rejected', 'completed', 'disputed', 'cancelled']
+            && !(existing().status in ['collected', 'in_diagnosis', 'in_repair', 'quality_check'] && incoming().status == 'cancelled')
+            && (incoming().status != 'approved' || existing().status == 'quoted')
+            && (incoming().status != 'quote_rejected' || existing().status == 'quoted')
+            && (incoming().status != 'completed' || existing().status == 'ready_delivery')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'statusNote', 'disputeReason', 'logisticsStatus', 'updatedAt'])) ||
+          // Assigned approved technician controlled workflow + logistics checkpoint updates
+          (isTechnician()
+            && existing().technicianUid == request.auth.uid
+            && !isTerminalBookingStatus(existing().status)
+            && existing().status != 'disputed'
+            && (incoming().status == existing().status || isValidTechTransition(existing().status, incoming().status))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'statusNote', 'diagnosisNotes', 'spareParts', 'qualityChecks', 'etaDate', 'delayReason', 'disputeReason', 'logisticsStatus', 'logisticsAssigneeName', 'logisticsNotes', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(bookingId);
+
+      // Append-only synchronized repair timeline events
+      match /events/{eventId} {
+        allow get: if isValidId(bookingId) && isValidId(eventId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow list: if isValidId(bookingId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerified() && isValidId(bookingId) && isValidId(eventId)
+          && isValidBookingEvent(incoming(), eventId, bookingId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/bookings/$(bookingId))
+          && (
+            isAdmin() ||
+            get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+            (isTechnician() && get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid)
+          );
+        allow update, delete: if false;
+      }
+
+      // Digital Chain of Custody (append-only; owner may only acknowledge existing handover)
+      match /custody/{entryId} {
+        allow get: if isValidId(bookingId) && isValidId(entryId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow list: if isValidId(bookingId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerified() && isValidId(bookingId) && isValidId(entryId)
+          && isValidCustodyEntry(incoming(), entryId, bookingId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/bookings/$(bookingId))
+          && (
+            isAdmin() ||
+            get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+            (isTechnician() && get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid)
+          );
+        allow update: if isVerified() && isValidId(bookingId) && isValidId(entryId)
+          && isValidCustodyEntry(incoming(), entryId, bookingId)
+          && incoming().id == existing().id
+          && incoming().bookingId == existing().bookingId
+          && incoming().createdAt == existing().createdAt
+          && (
+            isAdmin() ||
+            (get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid
+              && existing().customerAcknowledged == false
+              && incoming().customerAcknowledged == true
+              && incoming().diff(existing()).affectedKeys().hasOnly(['customerAcknowledged', 'acknowledgedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Salted expiring one-time handover codes (plaintext strictly isolated in ownerSecret!)
+      match /handoverCodes/{codeId} {
+        allow get: if isValidId(bookingId) && isValidId(codeId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          (isTechnician() && get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid) ||
+          isAdmin()
+        );
+        allow list: if isValidId(bookingId) && isSignedIn() && (
+          get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+          (isTechnician() && get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid) ||
+          isAdmin()
+        );
+        allow create: if isVerified() && isValidId(bookingId) && isValidId(codeId)
+          && isValidHandoverCode(incoming(), codeId, bookingId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().attempts == 0
+          && incoming().used == false
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/bookings/$(bookingId))
+          && (
+            isAdmin() ||
+            get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid
+          );
+        allow update: if isVerified() && isValidId(bookingId) && isValidId(codeId)
+          && isValidHandoverCode(incoming(), codeId, bookingId)
+          && incoming().id == existing().id
+          && incoming().bookingId == existing().bookingId
+          && incoming().saltHex == existing().saltHex
+          && incoming().codeHash == existing().codeHash
+          && incoming().expiresAtMs == existing().expiresAtMs
+          && incoming().createdAt == existing().createdAt
+          && (
+            isAdmin() ||
+            (isTechnician()
+              && get(/databases/$(database)/documents/bookings/$(bookingId)).data.technicianUid == request.auth.uid
+              && existing().used == false
+              && incoming().attempts >= existing().attempts
+              && incoming().diff(existing()).affectedKeys().hasOnly(['attempts', 'used']))
+          );
+        allow delete: if isAdmin() && isValidId(bookingId) && isValidId(codeId);
+
+        // Plaintext handover code — STRICTLY booking owner or admin ONLY (never technicians!)
+        match /ownerSecret/{secretId} {
+          allow get, list: if isValidId(bookingId) && isValidId(codeId) && isSignedIn() && (
+            get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid ||
+            isAdmin()
+          );
+          allow create: if isVerified() && isValidId(bookingId) && isValidId(codeId)
+            && secretId == 'current'
+            && get(/databases/$(database)/documents/bookings/$(bookingId)).data.ownerId == request.auth.uid
+            && incoming().keys().hasAll(['code', 'expiresAtMs', 'createdAt'])
+            && incoming().keys().hasOnly(['code', 'expiresAtMs', 'createdAt'])
+            && incoming().code is string && incoming().code.size() == 6
+            && incoming().expiresAtMs is number
+            && incoming().createdAt == request.time;
+          allow update, delete: if isAdmin() && isValidId(bookingId) && isValidId(codeId);
+        }
+      }
+    }
+
+    // ---- /notifications/{notificationId} (Strictly Recipient/Admin) ----
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (
+        existing().recipientUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().recipientUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerified() && isValidId(notificationId)
+        && isValidNotification(incoming(), notificationId)
+        && incoming().read == false
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() ||
+          incoming().recipientUid == request.auth.uid ||
+          (incoming().bookingId != ''
+            && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId))
+            && (
+              get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.ownerId == request.auth.uid ||
+              get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.technicianUid == request.auth.uid
+            ))
+        );
+      allow update: if isVerified() && isValidId(notificationId)
+        && isValidNotification(incoming(), notificationId)
+        && incoming().id == existing().id
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().recipientUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
+        );
+      allow delete: if isVerified() && isValidId(notificationId) && (existing().recipientUid == request.auth.uid || isAdmin());
+    }
+
+    // ---- /quotations/{quoteId} ----
+    match /quotations/{quoteId} {
+      allow get: if isValidId(quoteId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        existing().technicianUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        existing().technicianUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(quoteId)
+        && isValidQuotation(incoming(), quoteId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId))
+        && (
+          isAdmin() ||
+          (isTechnician()
+            && incoming().technicianUid == request.auth.uid
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.technicianUid == request.auth.uid
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.ownerId == incoming().ownerId
+            && incoming().status == 'sent')
+        );
+      allow update: if isVerified() && isValidId(quoteId)
+        && isValidQuotation(incoming(), quoteId)
+        && incoming().id == existing().id
+        && incoming().bookingId == existing().bookingId
+        && incoming().ownerId == existing().ownerId
+        && incoming().technicianUid == existing().technicianUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          // Customer approve, reject, or request clarification (may select a pre-quoted compatible spare-part option)
+          (existing().ownerId == request.auth.uid
+            && existing().status in ['sent', 'clarification_requested']
+            && incoming().status in ['approved', 'rejected', 'clarification_requested']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'customerNote', 'selectedPartOptionId', 'selectedPartSnapshot', 'updatedAt'])) ||
+          // Technician marks prior quote superseded when issuing a revised quote (revised costs require fresh approval!)
+          (isTechnician()
+            && existing().technicianUid == request.auth.uid
+            && existing().status in ['sent', 'clarification_requested', 'rejected']
+            && incoming().status == 'superseded'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(quoteId);
+    }
+
+    // ---- /repairRecords/{recordId} ----
+    match /repairRecords/{recordId} {
+      allow get: if isValidId(recordId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        existing().technicianUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        existing().technicianUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(recordId)
+        && isValidRepairRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId))
+        && (
+          isAdmin() ||
+          (isTechnician()
+            && incoming().technicianUid == request.auth.uid
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.technicianUid == request.auth.uid
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.ownerId == incoming().ownerId)
+        );
+      allow update: if isAdmin() && isValidId(recordId)
+        && isValidRepairRecord(incoming(), recordId)
+        && incoming().id == existing().id
+        && incoming().bookingId == existing().bookingId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+
+      // Append-only auditable revision history for completed repair records
+      match /revisions/{revId} {
+        allow get, list: if isValidId(recordId) && isSignedIn() && (
+          get(/databases/$(database)/documents/repairRecords/$(recordId)).data.ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/repairRecords/$(recordId)).data.technicianUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerified() && isValidId(recordId) && isValidId(revId)
+          && isValidRecordRevision(incoming(), revId, recordId)
+          && incoming().editorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/repairRecords/$(recordId))
+          && (
+            isAdmin() ||
+            (isTechnician() && get(/databases/$(database)/documents/repairRecords/$(recordId)).data.technicianUid == request.auth.uid)
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // ---- /warranties/{warrantyId} ----
+    match /warranties/{warrantyId} {
+      allow get: if isValidId(warrantyId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(warrantyId)
+        && isValidWarranty(incoming(), warrantyId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId))
+        && (
+          isAdmin() ||
+          (isTechnician()
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.technicianUid == request.auth.uid
+            && get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.ownerId == incoming().ownerId)
+        );
+      allow update: if isVerified() && isValidId(warrantyId)
+        && isValidWarranty(incoming(), warrantyId)
+        && incoming().id == existing().id
+        && incoming().bookingId == existing().bookingId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid
+            && existing().status == 'active'
+            && incoming().status == 'claimed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimNote', 'claimReason', 'claimSubmittedAt', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(warrantyId);
+    }
+
+    // ---- /publicPassports/{verifyCode} (Privacy-Safe QR Verification; NO LIST/SCRAPING, NO PII!) ----
+    match /publicPassports/{verifyCode} {
+      allow get: if isValidId(verifyCode);
+      allow list: if false;
+      allow create: if isVerified() && isValidId(verifyCode)
+        && isValidPublicPassport(incoming(), verifyCode)
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isTechnician());
+      allow update: if isVerified() && isValidId(verifyCode)
+        && isValidPublicPassport(incoming(), verifyCode)
+        && incoming().verifyCode == existing().verifyCode
+        && incoming().passportId == existing().passportId
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isTechnician());
+      allow delete: if isAdmin() && isValidId(verifyCode);
+    }
+
+    // ---- /spareParts/{partId} (Public catalogue read; tech may submit unverified records; admin attests verification) ----
+    match /spareParts/{partId} {
+      allow get: if isValidId(partId);
+      allow list: if true;
+      allow create: if isVerified() && isValidId(partId)
+        && isValidSparePart(incoming(), partId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isTechnician() && incoming().attestedVerified == false && incoming().attestedBy == '')
+        );
+      allow update: if isVerified() && isValidId(partId)
+        && isValidSparePart(incoming(), partId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isTechnician() && incoming().attestedVerified == existing().attestedVerified && incoming().attestedBy == existing().attestedBy)
+        );
+      allow delete: if isAdmin() && isValidId(partId);
+    }
+  }
+}

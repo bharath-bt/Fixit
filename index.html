@@ -4,13 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>FixIt: Repair. Restore. Rely.</title>
-<meta name="claude:search" content="App-style prototype of FixIt, a device repair service, in English, Hindi and Kannada. Visitors pick a device and area, choose a problem, compare sample technicians and arrange pickup. Clean green and white design.">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<meta name="description" content="Device repair booking and management platform with role-based dashboards, database-backed estimates, repair warranties, and Gemini-assisted fault classification.">
+<meta property="og:title" content="FixIt: Repair. Restore. Rely.">
+<meta property="og:description" content="Device repair booking and management platform with role-based dashboards, database-backed estimates, repair warranties, and Gemini-assisted fault classification.">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/src/style.css">
 <link rel="icon" href="/favicon.svg">
 </head>
 <body>
-<header><a href="#home">FixIt</a><select id="lang" aria-label="Language"><option value="0">English</option><option value="1">हिन्दी</option><option value="2">ಕನ್ನಡ</option></select></header>
+<a class="skip-link" href="#m">Skip to main content</a>
+<header id="hdr">
+  <a href="#home" class="brand">FixIt</a>
+  <nav id="nav" aria-label="Primary"></nav>
+  <select id="lang" aria-label="Language"><option value="0">English</option><option value="1">हिन्दी</option><option value="2">ಕನ್ನಡ</option></select>
+</header>
 <main id="m"></main>
 <script type="module" src="/src/main.js"></script>
 </body>
